@@ -1,0 +1,144 @@
+# Auto-PR from event suggestions.
+#
+# When an issue is opened / labeled with `event-suggestion`, this workflow
+# extracts the ```yaml ... ``` block the submission form embeds in the issue
+# body and opens a pull request on TerceiraEvents/TerceiraEvents.github.io
+# that appends the snippet to `_data/special_events.yml`, then comments back
+# on the issue with a link to the PR.
+#
+# Required repository secret:
+#   EVENTS_SITE_PAT — a fine-grained PAT (or classic token with `repo` scope)
+#                     owned by an account with write access to
+#                     TerceiraEvents/TerceiraEvents.github.io. Needs
+#                     Contents: read/write and Pull requests: read/write on
+#                     that repo. The default GITHUB_TOKEN can't reach a
+#                     different repository, so a PAT is required.
+#
+# The workflow is idempotent: before doing anything it checks for an existing
+# "Auto-PR created:" comment on the issue, so re-labeling or editing the
+# issue won't create duplicate PRs.
+
+name: Auto-PR from Event Suggestion
+
+on:
+  issues:
+    types: [opened, labeled, edited]
+
+permissions:
+  issues: write
+  contents: read
+
+jobs:
+  create-pr:
+    if: contains(github.event.issue.labels.*.name, 'event-suggestion')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Skip if a PR was already created for this issue
+        id: guard
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          existing=$(gh issue view "$ISSUE_NUMBER" --repo "$REPO" \
+            --json comments \
+            --jq '[.comments[] | select(.body | startswith("Auto-PR created:"))] | length')
+          if [ "$existing" != "0" ]; then
+            echo "A PR was already created for this issue; skipping."
+            echo "processed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "processed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Extract YAML snippet from issue body
+        if: steps.guard.outputs.processed != 'true'
+        env:
+          BODY: ${{ github.event.issue.body }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, sys
+          body = os.environ.get("BODY", "").replace("\r\n", "\n")
+          match = re.search(r"```ya?ml\s*\n(.*?)\n```", body, re.DOTALL)
+          if not match:
+              print("::error::No ```yaml code block found in issue body.", file=sys.stderr)
+              sys.exit(1)
+          snippet = match.group(1).rstrip() + "\n"
+          with open("/tmp/event_snippet.yaml", "w", encoding="utf-8") as f:
+              f.write(snippet)
+          print("Extracted snippet:")
+          print(snippet)
+          PY
+
+      - name: Checkout TerceiraEvents.github.io
+        if: steps.guard.outputs.processed != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: TerceiraEvents/TerceiraEvents.github.io
+          token: ${{ secrets.EVENTS_SITE_PAT }}
+          path: site
+
+      - name: Append snippet, commit and push branch
+        if: steps.guard.outputs.processed != 'true'
+        working-directory: site
+        env:
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          git config user.name "terceira-events-bot"
+          git config user.email "terceira-events-bot@users.noreply.github.com"
+          BRANCH="event-suggestion-${ISSUE_NUMBER}"
+          git checkout -b "$BRANCH"
+          # Ensure we separate from any trailing content with a blank line.
+          if [ -s _data/special_events.yml ] && [ "$(tail -c 1 _data/special_events.yml)" != "" ]; then
+            printf '\n' >> _data/special_events.yml
+          fi
+          printf '\n' >> _data/special_events.yml
+          cat /tmp/event_snippet.yaml >> _data/special_events.yml
+          git add _data/special_events.yml
+          git commit -m "Add event from suggestion #${ISSUE_NUMBER}"
+          git push -u origin "$BRANCH"
+
+      - name: Open PR on TerceiraEvents.github.io
+        if: steps.guard.outputs.processed != 'true'
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.EVENTS_SITE_PAT }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_URL: ${{ github.event.issue.html_url }}
+        run: |
+          set -euo pipefail
+          # Strip the "Event Suggestion: " prefix if present for a cleaner PR title.
+          pr_title="${ISSUE_TITLE#Event Suggestion: }"
+          pr_title="Add event: ${pr_title}"
+          pr_body=$(cat <<EOF
+          Automated PR generated from ${ISSUE_URL}.
+
+          Appends the ready-to-paste YAML snippet from the event suggestion
+          to \`_data/special_events.yml\`. Please review dates, venue and
+          description before merging.
+
+          Closes TerceiraEvents/TerceiraEventsFeedback#${ISSUE_NUMBER}.
+          EOF
+          )
+          pr_url=$(gh pr create \
+            --repo TerceiraEvents/TerceiraEvents.github.io \
+            --base main \
+            --head "event-suggestion-${ISSUE_NUMBER}" \
+            --title "$pr_title" \
+            --body "$pr_body")
+          echo "url=$pr_url" >> "$GITHUB_OUTPUT"
+
+      - name: Comment on feedback issue with PR link
+        if: steps.guard.outputs.processed != 'true' && steps.pr.outputs.url != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          REPO: ${{ github.repository }}
+          PR_URL: ${{ steps.pr.outputs.url }}
+        run: |
+          set -euo pipefail
+          gh issue comment "$ISSUE_NUMBER" --repo "$REPO" \
+            --body "Auto-PR created: ${PR_URL}"
